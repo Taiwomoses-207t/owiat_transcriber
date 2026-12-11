@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audio & Video Transcriber</title>
+<style>
+  :root { --bg:#0f1420; --card:#1a2132; --text:#e8ecf4; --muted:#8b95ab; --accent:#5b8cff; --ok:#3ecf8e; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 20px 16px 60px; }
+  h1 { font-size: 1.5rem; margin: 8px 0 4px; }
+  p.sub { color: var(--muted); margin: 0 0 20px; font-size: .95rem; }
+  .card { background: var(--card); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  label { display:block; font-size:.85rem; color:var(--muted); margin-bottom:6px; }
+  select, button { font: inherit; }
+  select { width:100%; padding:10px; border-radius:10px; border:1px solid #2c3650; background:#0f1420; color:var(--text); }
+  .drop { border:2px dashed #34415f; border-radius:12px; padding:28px 12px; text-align:center; cursor:pointer; color:var(--muted); }
+  .drop.over { border-color: var(--accent); color: var(--text); }
+  .drop strong { color: var(--text); }
+  input[type=file] { display:none; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:10px; padding:11px 16px; cursor:pointer; font-weight:600; }
+  button.sec { background:#2a3550; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  .bar { height:8px; background:#0f1420; border-radius:6px; overflow:hidden; margin-top:10px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition: width .2s; }
+  #status { font-size:.9rem; margin-top:10px; color:var(--muted); min-height:1.2em; }
+  #status.err { color: var(--bad); }
+  #status.ok { color: var(--ok); }
+  #out { width:100%; min-height:260px; background:#0f1420; color:var(--text); border:1px solid #2c3650; border-radius:10px; padding:12px; font: .95rem/1.55 ui-monospace, Menlo, Consolas, monospace; resize: vertical; }
+  .note { font-size:.8rem; color:var(--muted); margin-top:8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Audio & Video Transcriber</h1>
+  <p class="sub">Free and unlimited. Runs entirely in your browser. Your files never leave your device.</p>
+
+  <div class="card">
+    <label for="model">Accuracy vs speed (English)</label>
+    <select id="model">
+      <option value="Xenova/whisper-tiny.en">Fast: tiny (~40 MB, least accurate)</option>
+      <option value="Xenova/whisper-base.en" selected>Balanced: base (~75 MB)</option>
+      <option value="Xenova/whisper-small.en">Best: small (~250 MB, slow on phones)</option>
+    </select>
+    <div style="height:14px"></div>
+    <div class="drop" id="drop">
+      <div><strong>Tap to choose</strong> or drop an audio / video file</div>
+      <div id="fname" style="margin-top:6px;font-size:.85rem"></div>
+    </div>
+    <input type="file" id="file" accept="audio/*,video/*">
+    <div class="row">
+      <button id="go" disabled>Transcribe</button>
+    </div>
+    <div class="bar"><div id="prog"></div></div>
+    <div id="status"></div>
+  </div>
+
+  <div class="card">
+    <label for="out">Transcript (editable)</label>
+    <textarea id="out" placeholder="Your transcript will appear here with timestamps."></textarea>
+    <div class="row">
+      <button class="sec" id="copy">Copy</button>
+      <button class="sec" id="dl">Download .txt</button>
+      <button class="sec" id="claude">Copy with prophecy prompt</button>
+    </div>
+    <div class="note">"Copy with prophecy prompt" adds the detection instructions so you can paste everything straight into Claude.</div>
+  </div>
+</div>
+
+<script type="module">
+import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2';
+env.allowLocalModels = false;
+
+const $ = id => document.getElementById(id);
+const drop = $('drop'), fileInput = $('file'), go = $('go'), out = $('out');
+const statusEl = $('status'), prog = $('prog');
+let file = null, transcriber = null, loadedModel = null;
+
+const PROMPT = `You are a Prophecy Detector for church prayer-session records. Read the transcript below and extract every statement that sounds prophetic. Do not judge whether it is true or from God. Only detect and report.
+
+COUNTS: "Thus says the Lord...", "I see...", "God is showing me...", predictions or warnings about a person/family/church/nation, words of knowledge, promises spoken as God's message.
+DOES NOT COUNT: ordinary prayers, worship, testimonies, announcements, teaching, general encouragement.
+
+For each item give: 1) timestamp 2) exact quote (never rewrite) 3) speaker if known 4) type (Prediction / Warning / Word of knowledge / Promise / Direction) 5) directed at 6) confidence High/Medium/Low with one-line reason.
+Mark unclear parts [UNCLEAR]. Finish with total count and top 3 most specific statements. End with: "Detected by AI for review. A pastor or leader should verify all items."
+
+TRANSCRIPT:
+`;
+
+function setStatus(msg, cls='') { statusEl.textContent = msg; statusEl.className = cls; }
+function setProg(p) { prog.style.width = Math.max(0, Math.min(100, p)) + '%'; }
+function fmt(t) {
+  t = Math.floor(t || 0);
+  const h = Math.floor(t/3600), m = Math.floor((t%3600)/60), s = t%60;
+  const mm = String(m).padStart(2,'0'), ss = String(s).padStart(2,'0');
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function pick(f) {
+  if (!f) return;
+  file = f;
+  $('fname').textContent = `${f.name} (${(f.size/1048576).toFixed(1)} MB)`;
+  go.disabled = false;
+  setStatus('');
+}
+drop.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', e => pick(e.target.files[0]));
+['dragenter','dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => pick(e.dataTransfer.files[0]));
+
+async function decodeToMono16k(f) {
+  const buf = await f.arrayBuffer();
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  const audio = await ctx.decodeAudioData(buf);
+  await ctx.close();
+  if (audio.numberOfChannels === 1) return audio.getChannelData(0);
+  const a = audio.getChannelData(0), b = audio.getChannelData(1);
+  const mono = new Float32Array(a.length);
+  for (let i = 0; i < a.length; i++) mono[i] = (a[i] + b[i]) / 2;
+  return mono;
+}
+
+go.addEventListener('click', async () => {
+  if (!file) return;
+  go.disabled = true; out.value = ''; setProg(0);
+  const modelName = $('model').value;
+  try {
+    if (!transcriber || loadedModel !== modelName) {
+      setStatus('Downloading speech model (first time only)...');
+      transcriber = await pipeline('automatic-speech-recognition', modelName, {
+        progress_callback: p => {
+          if (p.status === 'progress' && p.progress != null) {
+            setProg(p.progress);
+            setStatus(`Downloading model... ${Math.round(p.progress)}%`);
+          }
+        }
+      });
+      loadedModel = modelName;
+    }
+    setProg(0);
+    setStatus('Reading audio from your file...');
+    const samples = await decodeToMono16k(file);
+    const total = samples.length / 16000;
+
+    const start = Date.now();
+    const timer = setInterval(() => {
+      const s = Math.floor((Date.now() - start) / 1000);
+      setStatus(`Transcribing ${fmt(total)} of audio... ${fmt(s)} elapsed. Keep this tab open.`);
+    }, 1000);
+    // Indeterminate-style progress while running
+    let fake = 5; const pt = setInterval(() => { fake = Math.min(95, fake + 0.4); setProg(fake); }, 1000);
+
+    let result;
+    try {
+      result = await transcriber(samples, {
+        chunk_length_s: 30,
+        stride_length_s: 5,
+        return_timestamps: true
+      });
+    } finally { clearInterval(timer); clearInterval(pt); }
+
+    const lines = (result.chunks || []).map(c => `[${fmt(c.timestamp[0])}] ${c.text.trim()}`);
+    out.value = lines.length ? lines.join('\n') : (result.text || '').trim();
+    setProg(100);
+    setStatus('Done. Review the transcript below.', 'ok');
+  } catch (err) {
+    console.error(err);
+    setStatus('Failed: ' + (err.message || err) + '. Try a smaller model, a shorter file, or an audio-only file.', 'err');
+  } finally {
+    go.disabled = false;
+  }
+});
+
+async function copyText(t, okMsg) {
+  try { await navigator.clipboard.writeText(t); setStatus(okMsg, 'ok'); }
+  catch { out.select(); document.execCommand('copy'); setStatus(okMsg, 'ok'); }
+}
+$('copy').onclick = () => out.value && copyText(out.value, 'Copied.');
+$('claude').onclick = () => out.value && copyText(PROMPT + out.value, 'Copied with prompt. Paste into Claude.');
+$('dl').onclick = () => {
+  if (!out.value) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([out.value], { type: 'text/plain' }));
+  a.download = (file ? file.name.replace(/\.[^.]+$/, '') : 'transcript') + '.txt';
+  a.click();
+};
+</script>
+</body>
+</html>
