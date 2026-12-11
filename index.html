@@ -49,7 +49,7 @@
       <div><strong>Tap to choose</strong> or drop an audio / video file</div>
       <div id="fname" style="margin-top:6px;font-size:.85rem"></div>
     </div>
-    <input type="file" id="file" accept="audio/*,video/*">
+    <input type="file" id="file" accept="audio/*,video/*,.aac,.m4a,.mp3,.wav,.ogg,.opus,.flac,.amr,.3gp,.mp4,.mov,.mkv,.webm">
     <div class="row">
       <button id="go" disabled>Transcribe</button>
     </div>
@@ -77,16 +77,16 @@ async function loadLib() {
   const base = new URL('./', location.href).href;
   const urls = [
     base + 'transformers.min.js',
-    'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/transformers.min.js',
-    'https://esm.sh/@xenova/transformers@2.17.2'
+    'https://cdn.jsdelivr.net/npm/@huggingface/transformers/dist/transformers.min.js'
   ];
   const errs = [];
   for (const u of urls) {
     try {
       const m = await import(u);
       m.env.allowLocalModels = false;
-      m.env.backends.onnx.wasm.wasmPaths = base;   // use the .wasm files from this site
-      m.env.backends.onnx.wasm.numThreads = 1;     // GitHub Pages cannot do multi-thread
+      const w = m.env.backends.onnx.wasm;
+      w.wasmPaths = { mjs: base + 'ort-wasm-simd-threaded.mjs', wasm: base + 'ort-wasm-simd-threaded.wasm' };
+      w.numThreads = 1;
       pipeline = m.pipeline;
       return;
     } catch (e) { errs.push(u.slice(0, 40) + ': ' + (e && e.message || e)); }
@@ -156,6 +156,7 @@ go.addEventListener('click', async () => {
       await loadLib();
       setStatus('Downloading speech model (first time only)...');
       transcriber = await pipeline('automatic-speech-recognition', modelName, {
+        dtype: 'q8', device: 'wasm',
         progress_callback: p => {
           if (p.status === 'progress' && p.progress != null) {
             setProg(p.progress);
