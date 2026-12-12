@@ -71,7 +71,7 @@
 
 <script>
 // Library is loaded only when you press Transcribe, so choosing/dropping files always works.
-let pipeline = null;
+let pipeline = null, hfEnv = null;
 async function loadLib() {
   if (pipeline) return;
   const base = new URL('./', location.href).href;
@@ -88,6 +88,7 @@ async function loadLib() {
       w.wasmPaths = { mjs: base + 'ort-wasm-simd-threaded.mjs', wasm: base + 'ort-wasm-simd-threaded.wasm' };
       w.numThreads = 1;
       pipeline = m.pipeline;
+      hfEnv = m.env;
       return;
     } catch (e) { errs.push(u.slice(0, 40) + ': ' + (e && e.message || e)); }
   }
@@ -155,15 +156,33 @@ go.addEventListener('click', async () => {
       setStatus('Loading speech library...');
       await loadLib();
       setStatus('Downloading speech model (first time only)...');
-      transcriber = await pipeline('automatic-speech-recognition', modelName, {
-        dtype: 'q8', device: 'wasm',
-        progress_callback: p => {
-          if (p.status === 'progress' && p.progress != null) {
-            setProg(p.progress);
-            setStatus(`Downloading model... ${Math.round(p.progress)}%`);
-          }
+      const hosts = ['https://huggingface.co/', 'https://hf-mirror.com/'];
+      const hostErrs = [];
+      transcriber = null;
+      for (const host of hosts) {
+        let currentFile = '';
+        try {
+          hfEnv.remoteHost = host;
+          setProg(0);
+          setStatus('Downloading speech model from ' + new URL(host).host + ' (first time only)...');
+          transcriber = await pipeline('automatic-speech-recognition', modelName, {
+            dtype: 'q8', device: 'wasm',
+            progress_callback: p => {
+              if (p.file) currentFile = p.file;
+              if (p.status === 'progress' && p.progress != null) {
+                setProg(p.progress);
+                setStatus(`Downloading model (${new URL(host).host})... ${Math.round(p.progress)}%`);
+              }
+            }
+          });
+          break;
+        } catch (e) {
+          hostErrs.push(new URL(host).host + ' failed' + (currentFile ? ' at file "' + currentFile + '"' : '') + ': ' + (e && e.message || e));
         }
-      });
+      }
+      if (!transcriber) {
+        throw new Error('Could not download the speech model. ' + hostErrs.join(' | ') + ' -- Your network may be blocking the model host; try another network.');
+      }
       loadedModel = modelName;
     }
     setProg(0);
